@@ -1,12 +1,16 @@
-Welcome to the VCF Trusted Certificate Import UI — Technical Wiki!
-<img width="1913" height="1069" alt="UI View" src="https://github.com/user-attachments/assets/d66d5e57-f8a9-4117-b331-db9314f89c53" />
+# VCF Trusted Certificate Import UI — Technical Wiki
 
+## Scope
 
-> **Scope**: This wiki documents the architecture, design choices, features, and
-> operational guidance for `VCF9TrustedCert.ps1` — a WPF-based PowerShell tool that
-> imports **trusted SSL certificate chains** into VMware Cloud Foundation (VCF)
-> components (vCenter, NSX, SDDC Manager, VCF Installer). This is the **No‑Verbose**
-> build with **real-time UI log** and **file logging**.
+This wiki documents the current **VCF Trusted Certificate Import UI** implementation:
+
+```text
+VCFTrustedChainTool-ShellStreamUI-v3.0.2.ps1
+```
+
+The current version is a **standalone Windows PowerShell WinForms tool** that imports trusted proxy/root CA certificates into VMware Cloud Foundation appliance trust stores using **Posh-SSH ShellStream** and an interactive `su -` workflow.
+
+This wiki replaces older documentation that described a WPF/API-driven tool for vCenter, NSX, VCF SDK, and Installer API paths. Those older paths are no longer part of the current ShellStream UI version.
 
 ---
 
@@ -22,196 +26,313 @@ Welcome to the VCF Trusted Certificate Import UI — Technical Wiki!
 8. [Supported Targets & Behaviors](#supported-targets--behaviors)
 9. [Certificate Handling](#certificate-handling)
 10. [Execution Flow](#execution-flow)
-11. [Logging & Observability](#logging--observability)
-12. [Run Folder Layout](#run-folder-layout)
-13. [Error Handling & Idempotency](#error-handling--idempotency)
-14. [Configuration & Defaults](#configuration--defaults)
-15. [Security Posture](#security-posture)
-16. [Performance & UX Considerations](#performance--ux-considerations)
-17. [Extensibility Guide](#extensibility-guide)
-18. [Troubleshooting](#troubleshooting)
-19. [FAQ](#faq)
-20. [Versioning & Maintenance](#versioning--maintenance)
-21. [Change Log](#change-log)
+11. [Import Workflow Details](#import-workflow-details)
+12. [Restart Workflow](#restart-workflow)
+13. [Validation Workflow](#validation-workflow)
+14. [Logging & Observability](#logging--observability)
+15. [Run Folder Layout](#run-folder-layout)
+16. [Error Handling](#error-handling)
+17. [Configuration & Defaults](#configuration--defaults)
+18. [Security Posture](#security-posture)
+19. [Performance & UX Considerations](#performance--ux-considerations)
+20. [Troubleshooting](#troubleshooting)
+21. [FAQ](#faq)
+22. [Versioning & Maintenance](#versioning--maintenance)
+23. [Change Log](#change-log)
 
 ---
 
 ## Overview
 
-`VCF9TrustedCert.ps1` is a Windows Presentation Foundation (WPF) UI tool written in
-PowerShell 7 that **imports trusted SSL certificate chains** into core **VCF**
-components:
+`VCFTrustedChainTool-ShellStreamUI-v3.0.2.ps1` is a Windows PowerShell / WinForms UI tool for importing trusted CA certificates into VCF appliance trust stores.
 
-- **vCenter** (via VMware **PowerCLI**)
-- **NSX** (via **REST API**)
-- **SDDC Manager** (via **VCF SDK**)
-- **VCF Installer** (via **Installer API**) with authentication token
+The current workflow mirrors the tested manual KB-style process:
 
-The tool focuses on **trusted certificate stores** (what the platforms trust), **not**
-replacing machine certificates. A typical use case is adding enterprise or partner
-**Root/Intermediate CAs** so that outbound calls, federation, or integrations succeed
-without TLS warnings.
+```bash
+ssh vcf@<target>
+su -
+KEY=$(cat /etc/vmware/vcf/commonsvcs/trusted_certificates.key)
+keytool -importcert ... commonsvcs trusted_certificates.store
+keytool -importcert ... Java cacerts
+keytool -list -v ... commonsvcs trusted_certificates.store
+```
 
-This build intentionally **disables Verbose** and **does not use transcript**, providing
-clean, structured logs and a deterministic UI log pane.
+The tool focuses on the trust stores used by **SDDC Manager** and **VCF Installer** appliances. It does **not** replace machine certificates.
+
+A typical use case is importing an enterprise SSL inspection proxy CA, partner root CA, or internal CA so VCF components can trust outbound TLS connections.
 
 ---
 
 ## Audience
 
-- VCF architects and engineers deploying/maintaining VCF 5.x/5.1+/9 aligned
-  environments.
-- vSphere/NSX administrators responsible for TLS hygiene and platform trust.
-- Operations teams executing repeatable, auditable trust updates.
+- VCF architects and engineers administering VCF 5.x/9-style environments.
+- Operations teams applying trusted proxy/root CA updates.
+- Engineers who need a repeatable, auditable way to run the VMware KB-style `keytool` workflow.
+- Administrators who can SSH to the appliance as `vcf` and elevate to root with `su -`.
 
 ---
 
 ## Key Features
 
-- **WPF UI** with target grid (Host, Username, Password, Port, Type) and action buttons.
-- **Idempotent imports** to vCenter/NSX/SDDC Manager/Installer; safe to re-run.
-- **Real-time UI log** (sync on startup, async after warm-up) and **file logging**
-  (`SSLInspect-*.log`).
-- **Result artifacts**: `Results.csv`, `ChainDebug.txt`, `ExpectedCAs.txt`.
-- **Input formats**: `.p7b/.p7c`, `.cer/.crt`, `.pem` (multi‑PEM supported).
-- **Prereq checks** and one-click module installs for VMware.PowerCLI and VCF.PowerCLI.
-- **No transcript / No verbose spam** (e.g., module _Importing/Exporting cmdlet_ noise).
+- **WinForms UI** with dark theme and resizable layout.
+- **Posh-SSH ShellStream** support for reliable interactive `su -` elevation.
+- **Target grid** for one or more SDDC Manager / VCF Installer appliances.
+- **One certificate at a time** import workflow.
+- **No skip logic**: existing aliases are deleted and re-imported.
+- **No automatic restart during import**.
+- **Restart Services** is a separate on-demand action.
+- **Validate Keystore** action saves full verbose keytool output.
+- **Results.csv** and **RemediationReport.html** are created per run.
+- Full shell output is saved for troubleshooting with known secrets redacted.
+- Passwords are not saved to target JSON files.
 
 ---
 
 ## Architecture at a Glance
 
+```mermaid
 flowchart LR
-    UI[WPF UI] -- Grid Inputs --> Orchestrator
-    subgraph Script
-    Orchestrator[Run/Test Controller]
-    Logger[Write-Log (UI + File)]
-    CertIO[Cert IO & Analysis]
-    Targets[Type Normalization & Defaults]
-    end
-
-    Orchestrator -- Load chain --> CertIO
-    Orchestrator -- For each target --> Adapter
-
-    subgraph Adapters
-    vCenter[PowerCLI Adapter]
-    NSX[REST Adapter]
-    SDDC[VCF SDK Adapter]
-    Installer[Installer API Adapter]
-    end
-
-    Adapter --> Logger
-    CertIO --> Logger
-    Orchestrator --> Logger
-
-    Logger --> File[(SSLInspect-*.log)]
-    Logger --> UILog[[Right Pane: Log]]
-
-    Orchestrator --> CSV[Results.csv]
-    CertIO --> ChainDebug[ChainDebug.txt]
-    CertIO --> ExpectedCAs[ExpectedCAs.txt]
+    UI[WinForms UI] --> Orchestrator[Action Controller]
+    Orchestrator --> TargetGrid[Targets Grid]
+    Orchestrator --> CertPrep[Certificate Normalization]
+    Orchestrator --> SSH[Posh-SSH Session]
+    SSH --> ShellStream[Interactive ShellStream]
+    ShellStream --> SU[su - to root]
+    SU --> Import[Keytool Import Workflow]
+    SU --> Validate[Keytool Validation Workflow]
+    SU --> Restart[Restart Services Workflow]
+    Import --> Reports[Run Folder Artifacts]
+    Validate --> Reports
+    Restart --> Reports
+    Orchestrator --> Log[UI Log + File Log]
+    Orchestrator --> Results[Results.csv / RemediationReport.html]
 ```
 
-**Design highlights**
-- *Single orchestrator* governs **Test** and **Run**.
-- *Adapters* encapsulate per‑platform logic (PowerCLI, REST, SDK, Installer API).
-- *Logger* writes to **UI** and **file** deterministically (no transcript).
+### Design highlights
+
+- The tool does not use API-based trust import paths.
+- ShellStream is used because `su -` requires an interactive password prompt.
+- Import, validate, and restart are separate actions.
+- Validation writes a full `keytool -list -v` report that can be reviewed after each operation.
 
 ---
 
 ## Prerequisites & Installation
 
-- **PowerShell 7+** (`pwsh.exe`)
-- **WPF/.NET** available on Windows host
-- **Connectivity** to component APIs (default **HTTPS 443**)
-- **Credentials** with appropriate roles:
-  - vCenter: `administrator@vsphere.local` (defaulted)
-  - NSX: `admin`
-  - SDDC Manager: administrative API user
-  - VCF Installer: `admin@local` (token auth)
-- **Modules** (auto-install buttons available in UI):
-  - `VMware.PowerCLI`
-  - `VCF.PowerCLI` (includes VCF SDK modules)
+### Workstation prerequisites
 
-> The script self‑signs on first run and relaunches in **STA** for WPF.
+- Windows workstation.
+- PowerShell.
+- `Posh-SSH` PowerShell module.
+- Network access to target appliance SSH port, usually `22`.
+- Certificate file to import, such as `.cer`, `.crt`, `.pem`, or `.der`.
+
+### Optional modules shown in UI
+
+The UI still displays VMware.PowerCLI prerequisite state for visibility, but the current ShellStream import workflow does **not** require PowerCLI.
+
+### Install Posh-SSH manually
+
+```powershell
+Install-Module Posh-SSH -Scope CurrentUser
+```
+
+Or use the **Install Posh-SSH** button in the UI.
+
+### Appliance prerequisites
+
+Per target, the tool requires:
+
+- SSH username, usually `vcf`.
+- SSH password.
+- Root password for interactive `su -`.
+- Access to `/etc/vmware/vcf/commonsvcs/trusted_certificates.key` after elevation.
+- Access to run `keytool` and the SDDC Manager restart script after elevation.
+
+Direct root SSH is not required.
 
 ---
 
 ## UI Walkthrough
 
-**Top: Prerequisites**
-- Shows PowerShell/WPF status, module presence, and optional OpenSSH client.
-- Buttons: **Recheck**, **Install VMware.PowerCLI**, **Install VCF.PowerCLI**.
+### Prerequisites
 
-**Certificate Chain**
-- Browse to `.p7b/.p7c`, `.cer/.crt`, or `.pem` file containing your CA(s).
+Displays:
 
-**Targets**
-- Grid with **Host**, **Username**, **Password**, **Port**, **Type** (`vCenter`, `NSX`,
-  `SDDC-Manager`, `VCF-Installer`, `VCF-Operations`).
-- Toolbar: **Add Row**, **Remove Selected**, **Load Targets**, **Save Targets**.
+- PowerShell version.
+- Posh-SSH status.
+- VMware.PowerCLI status.
 
-**Per‑Host Results**
-- Populates during **Test Connection** and **Run**.
+Buttons:
 
-**Log** (right pane)
-- Real-time log mirroring the `.log` file in the run folder.
+- **Recheck**
+- **Install Posh-SSH**
+- **Install PowerCLI**
 
-**Actions**
-- **Open Reports**, **Test Connection**, **Run**, **Close**.
+### Certificate / Alias
+
+Fields:
+
+- Local certificate path.
+- Alias to import.
+
+Example aliases:
+
+```text
+DominionProxy1
+VCFSSLPROXY
+CorporateRootCA
+```
+
+Keytool commonly displays aliases in lowercase in the validation output.
+
+### Targets
+
+Columns:
+
+- **Host (FQDN/IP)**
+- **Type**: `SDDC-Manager` or `VCF-Installer`
+- **Login Username**
+- **Login Password**
+- **Root Password for su -**
+- **Port**
+
+Toolbar:
+
+- **Add Row**
+- **Remove Selected**
+- **Load Targets**
+- **Save Targets**
+- **Generate Example JSON**
+
+Passwords are entered in the grid but are intentionally not saved to JSON.
+
+### Workflow Notes
+
+The UI shows a summary of the current workflow:
+
+```text
+Import = upload cert, su -, KEY=cat trusted_certificates.key, force delete alias,
+import commonsvcs, import Java cacerts, validate and save keytool report.
+Restart is separate.
+```
+
+### Per-Target Results
+
+Displays action status for each target:
+
+- Test
+- Import
+- Validate
+- Restart
+
+### Log
+
+Displays real-time structured log output.
+
+**Open Log** opens the current run log file.
+
+### Actions
+
+- **Browse**: select reports path.
+- **Test Login**: verify SSH login.
+- **Import Cert**: import the selected certificate and validate alias presence. Does not restart services.
+- **Validate Keystore**: generate a full keytool report and verify the selected alias.
+- **Restart Services**: run the restart script on demand.
+- **Close**: exit the UI.
 
 ---
 
 ## Quick Start
 
-1. Launch:
-   ```powershell
-   pwsh -ExecutionPolicy Bypass -File .\VCF9TrustedCert.ps1
-   ```
-2. Verify prerequisites; install modules if needed.
-3. Select a **certificate chain** file.
-4. Add **targets** (min: Host, Username, Type).
-5. **Test Connection** (optional) → validates reachability/auth.
-6. **Run** → imports trusted chain to each target.
-7. Click **Open Reports** to view artifacts.
+1. Launch the script:
+
+```powershell
+.\VCFTrustedChainTool-ShellStreamUI-v3.0.2.ps1
+```
+
+2. Confirm **Posh-SSH** is found under **Prerequisites**.
+3. Browse to a local certificate file.
+4. Enter an alias.
+5. Add or load target rows.
+6. Enter SSH and root passwords.
+7. Click **Test Login**.
+8. Click **Import Cert**.
+9. Repeat import for additional certificates as needed.
+10. Click **Restart Services** once after all imports.
+11. Click **Validate Keystore** to generate a fresh full keytool report.
 
 ---
 
 ## Supported Targets & Behaviors
 
-- **vCenter** — Uses **PowerCLI** `Add-VITrustedCertificate` against connected vCenter.
-- **NSX** — Calls `POST /api/v1/trust-management/certificates?action=import` with a
-  concatenated PEM bundle.
-- **SDDC Manager** — Uses **VCF SDK** operation for trusted certificates (`POST
-  /v1/sddc-manager/trusted-certificates`).
-- **VCF Installer** — Obtains token from `POST /v1/tokens`, then posts the certificate
-  to the same trusted-certs endpoint.
-- **VCF Operations** — Informational only (no published trust import API).
+### SDDC-Manager
 
-The tool auto-detects **Installer mode** on SDDC Manager endpoints and routes to the
-Installer API when a valid token is returned.
+Mechanism:
+
+```bash
+ssh <user>@<sddc-manager>
+su -
+keytool ...
+```
+
+Notes:
+
+- Default SSH username is typically `vcf`.
+- Default port is `22`.
+- Import and validation run as root through ShellStream.
+
+### VCF-Installer
+
+Mechanism:
+
+```bash
+ssh <user>@<vcf-installer>
+su -
+keytool ...
+```
+
+Notes:
+
+- Uses the same trust-store paths and keytool logic.
+- The same UI workflow applies.
+
+### No longer supported in this build
+
+The current v3.x ShellStream UI does not implement:
+
+- vCenter PowerCLI trust import.
+- NSX REST trust import.
+- VCF SDK trusted-certificate API import.
+- Installer API token workflow.
+- VCF Operations placeholder workflow.
 
 ---
 
 ## Certificate Handling
 
-**Accepted formats**
-- PKCS#7: `.p7b` / `.p7c` (collection imported via `X509Certificate2Collection`)
-- Single DER/PEM certificate: `.cer` / `.crt`
-- **PEM** with one or more `BEGIN/END CERTIFICATE` blocks (multi‑PEM supported)
+### Accepted formats
 
-**Chain analysis outputs**
-- `ChainDebug.txt` — Subject, Issuer, SelfSigned, IsCA (via Basic Constraints and
-  KeyUsage), Thumbprint, Validity window.
-- `ExpectedCAs.txt` — List of CA thumbprints (uppercase) and normalized subject DNs.
+- `.cer`
+- `.crt`
+- `.pem`
+- `.der`
 
-**CA detection logic**
-- `BasicConstraints` CA flag → **IsCA**.
-- Fallbacks: self-signed subjects or `KeyCertSign` in KeyUsage.
+### Normalization
 
-**PEM parsing**
-- The script scans for multiple PEM blocks and constructs `X509Certificate2` objects
-  per block.
+If the selected file is already PEM, the file is uploaded as PEM content.
+
+If the selected file is DER-style `.cer`, `.crt`, or `.der`, the tool converts the certificate to PEM and uploads the PEM content.
+
+The uploaded path is:
+
+```bash
+/tmp/vcftrust-<alias>.pem
+```
+
+### Import unit
+
+The UI is designed to import one certificate at a time. To import multiple certificates, repeat the import workflow with a unique alias for each certificate.
 
 ---
 
@@ -219,221 +340,419 @@ Installer API when a valid token is returned.
 
 ```mermaid
 sequenceDiagram
-  autonumber
-  actor User
-  participant UI as WPF UI
-  participant ORC as Orchestrator
-  participant CERT as Cert IO
-  participant ADP as Target Adapter
-  participant LOG as Logger
+    autonumber
+    actor User
+    participant UI as WinForms UI
+    participant ORC as Action Controller
+    participant SSH as Posh-SSH
+    participant SH as ShellStream
+    participant Root as Root Shell
+    participant LOG as Logger
+    participant RPT as Run Folder
 
-  User->>UI: Launch script
-  UI->>ORC: ContentRendered → New RunDir
-  ORC->>LOG: "UI started", "Run folder: ..."
-  User->>UI: Browse chain & add targets
-  User->>UI: Test Connection / Run
-  UI->>ORC: Execute action
-  ORC->>CERT: Load & inspect chain
-  CERT-->>ORC: Cert objects + CA set
-  loop For each target
-    ORC->>ADP: Apply per-target import
-    ADP-->>ORC: Result (Pass/Info/Fail, message)
-    ORC->>LOG: Per-step lines
-  end
-  ORC->>LOG: Write Results.csv, ChainDebug.txt, ExpectedCAs.txt
+    User->>UI: Select cert, alias, targets
+    User->>UI: Click Import Cert
+    UI->>ORC: Start import action
+    ORC->>SSH: New-SSHSession
+    SSH->>SH: CreateShellStream
+    SH->>Root: su - and root password
+    Root-->>SH: root prompt
+    ORC->>Root: Upload cert to /tmp
+    ORC->>Root: Run keytool import workflow
+    Root-->>ORC: Import RC and validation RC
+    ORC->>Root: keytool -list -v
+    ORC->>RPT: Save KeytoolList file
+    ORC->>LOG: Update UI log and file log
+    ORC->>UI: Add result row
+```
+
+---
+
+## Import Workflow Details
+
+The import workflow performs the following steps after `su -` succeeds.
+
+### Read keystore password
+
+```bash
+KEY=$(cat /etc/vmware/vcf/commonsvcs/trusted_certificates.key)
+```
+
+### Define stores
+
+```bash
+COMMON='/etc/vmware/vcf/commonsvcs/trusted_certificates.store'
+JAVA='/etc/alternatives/jre/lib/security/cacerts'
+```
+
+### Force delete existing alias
+
+```bash
+keytool -delete -alias "$ALIAS" -keystore "$COMMON" -storepass "$KEY" >/dev/null 2>&1 || true
+keytool -delete -alias "$ALIAS" -keystore "$JAVA" -storepass changeit >/dev/null 2>&1 || true
+```
+
+### Import into commonsvcs
+
+```bash
+printf 'yes\n' | keytool -importcert \
+  -alias "$ALIAS" \
+  -file "$CERT" \
+  -keystore "$COMMON" \
+  -storepass "$KEY"
+```
+
+### Import into Java cacerts
+
+```bash
+printf 'yes\n' | keytool -importcert \
+  -alias "$ALIAS" \
+  -file "$CERT" \
+  -keystore "$JAVA" \
+  -storepass changeit
+```
+
+### Validate alias
+
+```bash
+keytool -list \
+  -keystore "$COMMON" \
+  -storepass "$KEY" \
+  -alias "$ALIAS"
+```
+
+### Generate full report
+
+```bash
+keytool -list -v \
+  -keystore "$COMMON" \
+  -storepass "$KEY"
+```
+
+---
+
+## Restart Workflow
+
+Restart is intentionally separate from import.
+
+This allows importing multiple certificates and restarting services once.
+
+The restart button runs:
+
+```bash
+printf 'y\n' | /opt/vmware/vcf/operationsmanager/scripts/cli/sddcmanager_restart_services.sh
+```
+
+Restart output is saved in:
+
+```text
+RestartServices-<host>.txt
+```
+
+---
+
+## Validation Workflow
+
+The **Validate Keystore** button runs:
+
+```bash
+KEY=$(cat /etc/vmware/vcf/commonsvcs/trusted_certificates.key)
+COMMON='/etc/vmware/vcf/commonsvcs/trusted_certificates.store'
+
+keytool -list \
+  -keystore "$COMMON" \
+  -storepass "$KEY" \
+  -alias "$ALIAS"
+
+keytool -list -v \
+  -keystore "$COMMON" \
+  -storepass "$KEY"
+```
+
+If the alias validation fails, the UI marks the target as failed.
+
+The full verbose report is saved in:
+
+```text
+KeytoolList-<host>-<alias>.txt
 ```
 
 ---
 
 ## Logging & Observability
 
-**Why no transcript?**
-- PowerShell transcripts hold an **exclusive file lock** and capture module import
-  noise. Removing transcript eliminates file lock conflicts and keeps logs clean.
+### Log file
 
-**Write-Log behavior**
-- Format: `[$(yyyy-MM-dd HH:mm:ss.fff)][LEVEL] Message`
-- Levels used: **INFO**, **WARN**, **ERROR** (no DEBUG/VERBOSE).
-- **UI log**: First ~50 lines are appended via **sync** Dispatcher (fast first paint),
-  then via **async** Dispatcher for responsiveness. A queue + timer flush handles early
-  messages before the UI is fully realized.
-- **File log**: UTF‑8 `SSLInspect-*.log` in the run folder.
+Each launch creates a structured log:
 
-**Per-host results**
-- Grid rows mirror the summary that also goes into **Results.csv**.
-
-**Sample log lines**
+```text
+VCFTrust-YYYYMMDD-HHMMSS.log
 ```
-[2025-11-02 19:41:55.437][INFO] ==== SSLInspect UI started ====
-[2025-11-02 19:41:55.444][INFO] Run folder: C:\Staging\SSLInspect-Run-20251102-194155
-[2025-11-02 19:42:10.102][INFO] [vcsa80.corp.example.com] vCenter trust updated.
-[2025-11-02 19:42:11.511][INFO] [10.10.50.253] Installer API: certificate already present (409).
+
+### Log format
+
+```text
+[yyyy-MM-dd HH:mm:ss.fff][LEVEL] Message
 ```
+
+Levels include:
+
+- `INFO`
+- `WARN`
+- `ERROR`
+- `PASS`
+- `FAIL`
+
+### Full shell output
+
+Import actions save full shell output to:
+
+```text
+FullShellOutput-Import-<host>-<alias>.txt
+```
+
+Known SSH/root passwords are redacted.
+
+### Keytool output
+
+Validation output is saved to:
+
+```text
+KeytoolList-<host>-<alias>.txt
+```
+
+This is the primary evidence file for confirming the certificate exists in the commonsvcs keystore.
 
 ---
 
 ## Run Folder Layout
 
-```
-SSLInspect-Run-YYYYMMDD-HHMMSS\
-  ├─ SSLInspect-YYYYMMDD-HHMMSS.log
-  ├─ Results.csv
-  ├─ ChainDebug.txt
-  └─ ExpectedCAs.txt
+Each launch creates:
+
+```text
+VCFTrust-Run-YYYYMMDD-HHMMSS\
+├─ VCFTrust-YYYYMMDD-HHMMSS.log
+├─ Results.csv
+├─ RemediationReport.html
+├─ InitialShellOutput-<host>.txt
+├─ FullShellOutput-Import-<host>-<alias>.txt
+├─ KeytoolList-<host>-<alias>.txt
+├─ RestartServices-<host>.txt
+└─ NormalizedCertificate-<guid>.pem
 ```
 
-- **Results.csv** columns: `Host,Type,Step,Status,Message`.
-- **ChainDebug.txt**: tabular dump of chain with CA flags and validity.
-- **ExpectedCAs.txt**: CA thumbprints and normalized subject DNs.
+### Results.csv columns
+
+```text
+Host,Type,Step,Status,Message
+```
 
 ---
 
-## Error Handling & Idempotency
+## Error Handling
 
-- **Non-terminating errors** from file writes are suppressed with `-ErrorAction
-  SilentlyContinue` to keep UI smooth.
-- **vCenter**: PowerCLI errors are caught and surfaced into grid + log.
-- **NSX / Installer / SDDC Manager**: HTTP **409** → treated as **idempotent already
-  present** and logged as **Info**.
-- **Test Connection**: indicates PASS/FAIL + message; does not mutate state.
+### Status semantics
 
-**Status semantics**
-- **Pass** — Operation completed successfully.
-- **Info** — No action required (e.g., already present, or advisory notes).
-- **Fail** — Operation/validation failed; message includes exception text.
+- **Pass**: action completed and validation succeeded.
+- **Warn**: action completed but a non-fatal issue was detected.
+- **Fail**: action failed or validation did not confirm the alias.
+
+### Import failure handling
+
+The import workflow fails if:
+
+- SSH login fails.
+- `su -` fails.
+- certificate upload fails.
+- commonsvcs import returns non-zero.
+- Java cacerts import returns non-zero.
+- alias validation returns non-zero.
+- full keytool report cannot be generated.
+
+### No skip behavior
+
+This version does not skip an alias that already exists. It deletes the alias first, then re-imports the selected certificate.
 
 ---
 
 ## Configuration & Defaults
 
-**Script switches**
-- `-NoRelaunch` — Skip STA relaunch (useful for advanced debugging only).
-- `-SignedOk`  — Internal flag used after self‑sign to avoid re‑sign loops.
-- `-NoAutoSign` — Disable self‑signing (requires policy/environment to allow run).
+### Target defaults
 
-**Type normalization**
-- Accepts flexible inputs (`sddc manager`, `vcf-installer`, `vcf ops`, etc.) and maps
-  to canonical types: `vCenter`, `NSX`, `SDDC-Manager`, `VCF-Installer`,
-  `VCF-Operations`.
+- Type: `SDDC-Manager`
+- Username: `vcf`
+- Port: `22`
 
-**Type defaults**
-- Port **443** for all; Username defaults per type:
-  - vCenter → `administrator@vsphere.local`
-  - NSX → `admin`
-  - SDDC Manager → `administrator@vsphere.local`
-  - VCF Installer → `admin@local`
-  - VCF Operations → `admin`
+### Target JSON
 
-**Known username fallbacks**
-- If user leaves common defaults/blank, the tool applies type defaults.
+Passwords are intentionally excluded from saved JSON.
+
+Example:
+
+```json
+[
+  {
+    "TargetName": "pod01sddc01.corp.example.com",
+    "Type": "SDDC-Manager",
+    "Username": "vcf",
+    "Port": 22
+  },
+  {
+    "TargetName": "pod01vcf9installer.corp.example.com",
+    "Type": "VCF-Installer",
+    "Username": "vcf",
+    "Port": 22
+  }
+]
+```
 
 ---
 
 ## Security Posture
 
-- **Credentials** are entered into a WPF **PasswordBox** and kept **in memory only**
-  for the run. They are **not logged**.
-- **Code signing**: On first run, the script creates a self-signed **Code Signing**
-  certificate and signs itself, adding the cert to `CurrentUser\Root` and
-  `CurrentUser\TrustedPublisher` for trust in the local context.
-- **HTTPS**: REST calls use `-SkipCertificateCheck` solely to bootstrap **trust store
-  import**. Once CAs are imported, future interactions can use validated chains.
-- **Logging**: Logs avoid including secrets and focus on status, endpoints, and errors.
+- SSH and root passwords are held in memory only for the current UI session.
+- Passwords are not saved to JSON.
+- Known secrets are redacted from saved shell output.
+- The certificate is copied to `/tmp` on the target appliance for import.
+- The tool uses interactive `su -`; direct root SSH is not required.
+- The tool does not run REST calls with certificate validation disabled.
 
 ---
 
 ## Performance & UX Considerations
 
-- **No Transcript**: Avoids exclusive file locks and transcript noise.
-- **No Verbose**: Prevents PowerShell module import spam.
-- **UI Log Warm-up**: First ~50 lines use sync Dispatcher (`Render` priority) to ensure
-  immediate visibility; subsequent lines are async for smoothness.
-- **Timer + Queue**: Ensures early messages aren’t dropped before the UI is ready.
-
----
-
-## Extensibility Guide
-
-**Add a new target type**
-1. Extend `Get-TypeDefaults` and `Normalize-TargetType` with the canonical name and
-   defaults.
-2. Implement a new adapter function mirroring `Invoke-NSXCaImport` /
-   `Add-SddcTrustedCertificateSDK` style.
-3. Update the `switch ($targetType)` in **Run** to call your adapter.
-4. (Optional) Extend **Test-Target** with reachability/auth checks.
-
-**Add validation/verify mode**
-- Introduce a `Verify` action that retrieves trust stores and compares against
-  `ExpectedCAs.txt` (by thumbprint and/or normalized DN set).
-
-**Headless/CLI wrapper**
-- Add parameters `-Chain <path> -Targets <json> -Mode Run|Test` and reuse existing
-  functions (bypass WPF construction when headless).
+- Import does not restart services, so multiple certs can be imported before one restart.
+- Restart can take several minutes and is intentionally a separate button.
+- The UI is resizable and uses a dark theme.
+- The action bar has been simplified to avoid clipped buttons.
+- The tool opens the current log through **Open Log**; the reports folder path is visible in the action bar.
 
 ---
 
 ## Troubleshooting
 
-- **UI Log is blank**
-  - Ensure PowerShell **7+** and STA mode (script relaunches itself right away).
-  - If nothing prints, run from a console and check for startup errors.
+### Test Login passes but Import fails at su
 
-- **PowerCLI/VCF.PowerCLI not found**
-  - Use **Install** buttons under Prerequisites; then **Recheck**.
+Verify the same credentials manually:
 
-- **vCenter import fails**
-  - Verify network ACLs, DNS, and credentials.
-  - Check that your chain contains **CA certs**, not just a leaf cert.
+```bash
+ssh vcf@<target>
+su -
+```
 
-- **NSX/Installer returns 409**
-  - Expected for idempotent re-imports; it means the CA is already trusted.
+If manual `su -` fails, the UI import will fail.
 
-- **PEM parse errors**
-  - Ensure the file contains one or more valid blocks:
-    ```
-    -----BEGIN CERTIFICATE-----
-    ...
-    -----END CERTIFICATE-----
-    ```
+### Import succeeds but application behavior does not change
+
+Run **Restart Services** after all desired certificate imports.
+
+### Certificate does not appear in validation report
+
+Open:
+
+```text
+KeytoolList-<host>-<alias>.txt
+```
+
+Search for:
+
+```text
+Alias name: <alias-lowercase>
+```
+
+Keytool commonly displays aliases in lowercase.
+
+### Need to import multiple certificates
+
+Repeat **Import Cert** with a unique alias for each certificate. Then click **Restart Services** once.
+
+### Posh-SSH not found
+
+Click **Install Posh-SSH** or run:
+
+```powershell
+Install-Module Posh-SSH -Scope CurrentUser
+```
 
 ---
 
 ## FAQ
 
-**Does this replace machine certificates?**  
-No. It **adds trusted certificates** (CA/intermediate) to trust stores. For vCenter
-machine cert rotation, use the dedicated PowerCLI cmdlets.
+### Does this replace machine certificates?
 
-**Can I import a P7B that contains multiple certs?**  
-Yes. The script imports all certs from a PKCS#7 collection and handles them as a chain.
+No. This tool adds trusted certificates to appliance trust stores.
 
-**What’s written to the logs?**  
-Structured lines with timestamps and level; no secrets. See the [Logging](#logging--observability)
-section for examples.
+### Does Import Cert restart services?
 
-**Why skip certificate check on REST calls?**  
-It’s used **only** to bootstrap the trust import. After trusted CAs are present, you
-can enforce full TLS validation for subsequent automation.
+No. Restart is separate by design.
+
+### Do I need root SSH enabled?
+
+No. The tool SSHs as `vcf` or another user and then runs interactive `su -`.
+
+### Can I import several certs?
+
+Yes. Import one cert at a time with a unique alias, then restart services once.
+
+### Why does the alias appear lowercase?
+
+Keytool commonly displays aliases in lowercase. For example, `DominionProxy1` may appear as `dominionproxy1`.
+
+### What file proves the cert was imported?
+
+The main evidence file is:
+
+```text
+KeytoolList-<host>-<alias>.txt
+```
+
+This file contains the full `keytool -list -v` output for the commonsvcs keystore.
 
 ---
 
 ## Versioning & Maintenance
 
-- Script: `VCF9TrustedCert.ps1`
-- Recommended tag: `v1.0 (No-Verbose + UI log stable)`
-- Keep modules fresh:
-  ```powershell
-  Update-Module VMware.PowerCLI
-  Update-Module VCF.PowerCLI
-  ```
+```text
+Script: VCFTrustedChainTool-ShellStreamUI-v3.0.2.ps1
+Version: 3.0.2-shellstream-ui
+```
+
+Keep Posh-SSH current:
+
+```powershell
+Update-Module Posh-SSH
+```
 
 ---
 
 ## Change Log
 
-- **v1.0** — Initial public/stable build:
-  - Removed transcript & all Verbose to eliminate noise and file locks.
-  - Fixed UI control bindings and deterministic UI logging.
-  - Added idempotent handling for 409 responses on REST/SDK paths.
-  - Output artifacts: Results.csv, ChainDebug.txt, ExpectedCAs.txt.
+### v3.0.2
 
+- Removed **Open Reports** action button to reduce action bar crowding.
+- Adjusted bottom action bar layout so **Test Login** is not clipped.
+- Preserved ShellStream import, validate, and restart workflows.
+
+### v3.0.1
+
+- Improved dark theme.
+- Added resizable layout.
+- Fixed prerequisite button clipping.
+- Reduced black unused borders when maximized.
+
+### v3.0.0
+
+- First full UI version using ShellStream `su -`.
+- Removed Auto-Detect Proxy Cert.
+- Removed skip logic.
+- Import no longer restarts services automatically.
+- Added separate Restart Services and Validate Keystore actions.
+
+### v2.9.1
+
+- CLI validation build proving interactive ShellStream `su -` workflow works.
+- Confirmed import and full keytool validation report generation.
+
+### Deprecated earlier versions
+
+Earlier WPF/API versions included vCenter, NSX, SDK, and Installer API behavior. Those workflows are deprecated for this ShellStream UI branch.
